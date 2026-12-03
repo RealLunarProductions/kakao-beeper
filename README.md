@@ -70,6 +70,18 @@ started. Closing Beeper leaves it running; it stops with the session.
 Not yet: reactions, edits/deletes, member join/leave sync, backward backfill,
 sending files other than images.
 
+## Names, notifications, favorites
+
+Rooms carry your own KakaoTalk settings, not the shared ones:
+
+- Group rooms use the name you gave the room (`mcMetas.name`), then the shared title.
+- DMs use the nickname you saved for the friend (friend list `friendNickName`).
+- A room with notifications off (`pushAlert`) is muted; a favorited friend's DM gets the
+  `m.favourite` tag. Set `mute_only_on_create` / `tag_only_on_create` to `false` in the
+  bridge config so later changes in KakaoTalk are synced on resync.
+
+Pinned-to-top and favorite groups are not exposed by these endpoints yet.
+
 ## Connection handling
 
 agent-messenger drops its session when the LOCO socket closes and only logs in again on

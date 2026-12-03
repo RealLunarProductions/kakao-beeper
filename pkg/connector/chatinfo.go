@@ -72,12 +72,79 @@ func (kc *KakaoClient) getChat(ctx context.Context, chatID string) (*KakaoChat, 
 	return chat, nil
 }
 
+// KakaoChatSettings are the per-user room settings KakaoTalk keeps outside the room
+// itself. Nil fields mean the sidecar could not read them; the bridge then leaves the
+// Matrix side alone instead of overwriting it.
+type KakaoChatSettings struct {
+	CustomName *string `json:"custom_name"`
+	PushAlert  *bool   `json:"push_alert"`
+	Favorite   bool    `json:"-"`
+}
+
+// KakaoFriend is the user's own view of a friend: the nickname they gave them and
+// whether they starred them as a favorite.
+type KakaoFriend struct {
+	Nickname *string `json:"nickname"`
+	Favorite bool    `json:"favorite"`
+}
+
+func (kc *KakaoClient) getFriend(ctx context.Context, userID string) (KakaoFriend, bool) {
+	var friends map[string]KakaoFriend
+	if err := kc.call(ctx, "getFriends", map[string]any{}, &friends); err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get friend list")
+		return KakaoFriend{}, false
+	}
+	f, ok := friends[userID]
+	return f, ok
+}
+
+func (kc *KakaoClient) getChatSettings(ctx context.Context, chatID string) KakaoChatSettings {
+	var settings KakaoChatSettings
+	if err := kc.call(ctx, "getChatSettings", map[string]any{"chat_id": chatID}, &settings); err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Str("chat_id", chatID).Msg("Failed to get chat settings")
+	}
+	return settings
+}
+
+// roomName picks the name shown for a group chat: the name the user set on the room in
+// KakaoTalk, then the shared room title, then the member list.
+func roomName(settings KakaoChatSettings, chat *KakaoChat) *string {
+	if settings.CustomName != nil && *settings.CustomName != "" {
+		return settings.CustomName
+	}
+	if chat.Title != nil && *chat.Title != "" {
+		return chat.Title
+	}
+	return chat.DisplayName
+}
+
+// userLocalInfo mirrors the KakaoTalk notification switch as a Matrix mute. A room with
+// notifications off is muted forever; one with them on is unmuted.
+func userLocalInfo(settings KakaoChatSettings) *bridgev2.UserLocalPortalInfo {
+	info := &bridgev2.UserLocalPortalInfo{}
+	if settings.PushAlert != nil {
+		until := bridgev2.Unmuted
+		if !*settings.PushAlert {
+			until = event.MutedForever
+		}
+		info.MutedUntil = &until
+	}
+	if settings.Favorite {
+		info.Tag = ptr.Ptr(event.RoomTagFavourite)
+	}
+	if info.MutedUntil == nil && info.Tag == nil {
+		return nil
+	}
+	return info
+}
+
 func (kc *KakaoClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	chatID := string(portal.ID)
 	chat, err := kc.getChat(ctx, chatID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get chat: %w", err)
 	}
+	settings := kc.getChatSettings(ctx, chatID)
 	var members []KakaoMember
 	membersFull := true
 	if err = kc.call(ctx, "getMembers", map[string]any{"chat_id": chatID}, &members); err != nil {
@@ -127,6 +194,15 @@ func (kc *KakaoClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal)
 	switch chat.TypeName() {
 	case "DirectChat", "OD":
 		info.Type = ptr.Ptr(database.RoomTypeDM)
+		// Name the room after the friend the way the user saved them in KakaoTalk.
+		if other := string(info.Members.OtherUserID); other != "" {
+			if f, ok := kc.getFriend(ctx, other); ok {
+				settings.Favorite = f.Favorite
+				if f.Nickname != nil {
+					info.Name = f.Nickname
+				}
+			}
+		}
 	case "MemoChat":
 		info.Type = ptr.Ptr(database.RoomTypeDefault)
 		info.Name = ptr.Ptr("나와의 채팅")
@@ -134,12 +210,9 @@ func (kc *KakaoClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal)
 	default:
 		info.Type = ptr.Ptr(database.RoomTypeDefault)
 		info.Members.OtherUserID = ""
-		if chat.Title != nil && *chat.Title != "" {
-			info.Name = chat.Title
-		} else if chat.DisplayName != nil {
-			info.Name = chat.DisplayName
-		}
+		info.Name = roomName(settings, chat)
 	}
+	info.UserLocal = userLocalInfo(settings)
 	return info, nil
 }
 

@@ -291,6 +291,9 @@ func (kc *KakaoClient) syncChats(ctx context.Context) {
 				PortalKey:    kc.makePortalKey(chat.ChatID),
 				CreatePortal: true,
 			},
+			// Without this, a resync leaves rooms that already exist untouched, so a room
+			// renamed or muted in KakaoTalk would never be updated on the Matrix side.
+			GetChatInfoFunc:     kc.GetChatInfo,
 			LatestMessageTS:     latest,
 			BundledBackfillData: chat,
 		})

@@ -401,8 +401,68 @@ async function sendEmoticon(chatId, type, attachment, text = '') {
   return { success: true, status_code: 0, chat_id: String(chatId), log_id: logId, sent_at: res.body.sendAt ?? 0 }
 }
 
+// Per-user room settings that agent-messenger's getChat drops: the name the user gave the
+// room (CHATINFO mcMetas.name, shown in KakaoTalk instead of the member list) and the
+// notification switch (pushAlert). One extra CHATINFO read; failures only omit the fields.
+async function chatSettings(chatId) {
+  try {
+    return await need().executeWithReconnect(async ({ session }) => {
+      const res = await session.getChannelInfo(Long.fromString(String(chatId)))
+      const info = res.body?.chatInfo ?? {}
+      let customName = null
+      try {
+        const name = typeof info.mcMetas === 'string' ? JSON.parse(info.mcMetas)?.name : info.mcMetas?.name
+        customName = typeof name === 'string' && name.trim() ? name.trim() : null
+      } catch {}
+      return { custom_name: customName, push_alert: typeof info.pushAlert === 'boolean' ? info.pushAlert : null }
+    })
+  } catch (err) {
+    log('chat settings unavailable:', err?.message ?? err)
+    return {}
+  }
+}
+
+// Friend-list nicknames ("friendNickName": the name the user gave a friend) and the
+// favorite flag. They only exist in the friend list, not in CHATINFO, so DM rooms need
+// this to be named the way the user sees them in KakaoTalk. Cached; the list is large.
+const FRIENDS_TTL_MS = 10 * 60_000
+let friendsCache = { at: 0, map: {} }
+async function friends() {
+  if (Date.now() - friendsCache.at < FRIENDS_TTL_MS) return friendsCache.map
+  try {
+    const c = need()
+    const require = createRequire(import.meta.url)
+    const { getLocoDeviceConfig, LANG } = await import(pathToFileURL(join(dirname(require.resolve('agent-messenger/package.json')), 'dist/src/platforms/kakaotalk/protocol/config.js')).href)
+    const cfg = getLocoDeviceConfig(c.deviceType)
+    const res = await fetch('https://katalk.kakao.com/android/friends/update.json', {
+      method: 'POST',
+      headers: {
+        Authorization: `${c.oauthToken}-${c.deviceUuid}`,
+        A: `${cfg.os}/${cfg.appVersion}/${LANG}`,
+        'User-Agent': `KT/${cfg.appVersion} An/13 ${LANG}`,
+        'Accept-Language': LANG,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: 'contacts=[]&removed_contacts=[]&phone_model=SM-G998N&phone_number_type=1&type=f',
+    })
+    const body = await res.json()
+    if (!Array.isArray(body.friends)) throw new Error(`friend list status ${body.status}`)
+    const map = {}
+    for (const f of body.friends) {
+      const nick = typeof f.friendNickName === 'string' ? f.friendNickName.trim() : ''
+      map[String(f.userId)] = { nickname: nick || null, favorite: f.favorite === true }
+    }
+    friendsCache = { at: Date.now(), map }
+  } catch (err) {
+    log('friend list unavailable:', err?.message ?? err)
+    friendsCache = { at: Date.now() - FRIENDS_TTL_MS + 60_000, map: friendsCache.map } // retry in 1 min
+  }
+  return friendsCache.map
+}
+
 const methods = {
   start,
+  getFriends: async () => friends(),
   ping: async () => 'pong',
   getProfile: async () => plain(await need().getProfile()),
   getChats: async (p) => {
@@ -411,6 +471,7 @@ const methods = {
     return chats
   },
   getChat: async (p) => plain(await need().getChat(p.chat_id)),
+  getChatSettings: async (p) => plain(await chatSettings(p.chat_id)),
   getMembers: async (p) => plain(await getMembers(p.chat_id)),
   getMessages: async (p) => plain(await need().getMessages(p.chat_id, { count: p.count ?? 20, from: p.from })),
   getMessagePage: async (p) => plain(await need().getMessagePage(p.chat_id, { count: p.count ?? 50, from: p.from })),
